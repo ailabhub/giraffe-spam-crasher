@@ -20,6 +20,7 @@ type AnthropicMessage struct {
 
 type AnthropicRequest struct {
 	Model        string                 `json:"model"`
+	System       string                 `json:"system,omitempty"`
 	Messages     []AnthropicMessage     `json:"messages"`
 	MaxTokens    int                    `json:"max_tokens"`
 	Temperature  float64                `json:"temperature"`

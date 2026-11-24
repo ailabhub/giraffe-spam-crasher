@@ -9,9 +9,9 @@ import (
 )
 
 const (
-	anthropicContentTypeText = "text"
-	senderNamePrefix         = "SENDER_NAME: "
-	messageTextPrefix        = "MESSAGE_TEXT: "
+	AnthropicText     = "text"
+	senderNamePrefix  = "SENDER_NAME: "
+	messageTextPrefix = "MESSAGE_TEXT: "
 )
 
 type Message struct {
@@ -49,19 +49,19 @@ func (m *Message) IsEmpty() bool {
 func (m *Message) ToAnthropicMessage(prompt string) (AnthropicMessage, error) {
 	content := []AnthropicContent{
 		{
-			Type: anthropicContentTypeText,
+			Type: AnthropicText,
 			Text: prompt,
 		},
 	}
 	if m.UserName != "" {
 		content = append(content, AnthropicContent{
-			Type: anthropicContentTypeText,
+			Type: AnthropicText,
 			Text: senderNamePrefix + m.UserName,
 		})
 	}
 	if m.HasText() {
 		content = append(content, AnthropicContent{
-			Type: anthropicContentTypeText,
+			Type: AnthropicText,
 			Text: messageTextPrefix + m.Text,
 		})
 	}

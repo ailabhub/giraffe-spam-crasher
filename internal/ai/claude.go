@@ -16,6 +16,8 @@ import (
 	"golang.org/x/time/rate"
 )
 
+const jsonSchemaTypeKey = "type"
+
 type AnthropicProvider struct {
 	client      *http.Client
 	apiKey      string
@@ -43,8 +45,6 @@ func NewAnthropicProvider(apiKey, model string, rateLimit float64, prompt string
 }
 
 func (p *AnthropicProvider) ProcessMessage(ctx context.Context, message *structs.Message) (string, error) {
-	const jsonSchemaTypeKey = "type"
-
 	err := p.rateLimiter.Wait(ctx)
 	if err != nil {
 		return "", fmt.Errorf("rate limit error: %w", err)
@@ -81,13 +81,13 @@ func (p *AnthropicProvider) ProcessMessage(ctx context.Context, message *structs
 		},
 	}
 
-	responseText, statusCode, rawBody, err := p.sendMessagesRequest(ctx, request)
+	responseText, statusCode, rawBody, err := p.sendMessagesRequest(ctx, request, true)
 	if err != nil {
 		// Backward-compatible fallback for models/accounts where output_config is unsupported.
 		if statusCode == http.StatusBadRequest && strings.Contains(strings.ToLower(rawBody), "output_config") {
 			p.logger.Warn("Structured output unsupported, retrying without output_config", "model", p.model)
 			request.OutputConfig = nil
-			responseText, _, _, err = p.sendMessagesRequest(ctx, request)
+			responseText, _, _, err = p.sendMessagesRequest(ctx, request, true)
 		}
 	}
 	if err != nil {
@@ -97,13 +97,15 @@ func (p *AnthropicProvider) ProcessMessage(ctx context.Context, message *structs
 	return responseText, nil
 }
 
-func (p *AnthropicProvider) sendMessagesRequest(ctx context.Context, reqBody structs.AnthropicRequest) (responseText string, statusCode int, rawBody string, err error) {
+func (p *AnthropicProvider) sendMessagesRequest(ctx context.Context, reqBody structs.AnthropicRequest, logPayload bool) (responseText string, statusCode int, rawBody string, err error) {
 	requestBody, err := json.Marshal(reqBody)
 	if err != nil {
 		return "", 0, "", fmt.Errorf("error marshaling request: %w", err)
 	}
 
-	p.logger.Debug("Raw Anthropic API request", "body", string(requestBody))
+	if logPayload {
+		p.logger.Debug("Raw Anthropic API request", "body", string(requestBody))
+	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", "https://api.anthropic.com/v1/messages", bytes.NewBuffer(requestBody))
 	if err != nil {
@@ -126,7 +128,9 @@ func (p *AnthropicProvider) sendMessagesRequest(ctx context.Context, reqBody str
 	}
 
 	rawBody = string(rawRespBody)
-	p.logger.Debug("Raw Anthropic API response", "status", resp.Status, "body", rawBody)
+	if logPayload {
+		p.logger.Debug("Raw Anthropic API response", "status", resp.Status, "body", rawBody)
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		return "", resp.StatusCode, rawBody, fmt.Errorf("unexpected status code: %d, body: %s", resp.StatusCode, rawBody)

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	tgbotapi "github.com/OvyFlash/telegram-bot-api"
 	"github.com/ailabhub/giraffe-spam-crasher/internal/consts"
@@ -28,6 +29,8 @@ type Bot struct {
 	api               *tgbotapi.BotAPI
 	redis             *redis.Client
 	spamProcessor     SpamProcessor
+	profileReviewer   profileReviewer
+	reviewSlots       chan struct{}
 	config            *Config
 	adminCache        map[int64]AdminRights
 	cacheMutex        sync.RWMutex
@@ -49,7 +52,7 @@ type Setting struct {
 	BanUserThreshold int
 }
 
-func New(rdb *redis.Client, spamProcessor SpamProcessor, config *Config, logger *slog.Logger) (*Bot, error) {
+func New(rdb *redis.Client, spamProcessor SpamProcessor, reviewer profileReviewer, config *Config, logger *slog.Logger) (*Bot, error) {
 	token := os.Getenv("TELEGRAM_BOT_TOKEN")
 	api, err := tgbotapi.NewBotAPI(token)
 	if err != nil {
@@ -66,6 +69,8 @@ func New(rdb *redis.Client, spamProcessor SpamProcessor, config *Config, logger 
 		api:               api,
 		redis:             rdb,
 		spamProcessor:     spamProcessor,
+		profileReviewer:   reviewer,
+		reviewSlots:       make(chan struct{}, 4),
 		config:            config,
 		adminCache:        make(map[int64]AdminRights),
 		stopChan:          make(chan struct{}),
@@ -151,26 +156,24 @@ func (b *Bot) handleNewMessage(tgMessage *tgbotapi.Message, me *tgbotapi.User) {
 	}
 
 	privateMessage := message.UserID == message.ChannelID
-	isNewUser := true
+	openingCandidate := false
 	if !privateMessage {
-		isNewUser = b.isNewUser(ctx, &message)
+		var isNewUser bool
+		isNewUser, openingCandidate = b.newUserStatus(ctx, &message)
 		if !isNewUser {
 			return
 		}
 		// Set edit watch early to avoid missing fast edits before spam check finishes.
 		b.watchMessageForEdits(ctx, &message)
-	}
-
-	if !privateMessage {
 		b.incrementStat(message.ChannelID, consts.StatKeyCheckedCount)
 	}
 
-	processed, err := b.processTelegramMessage(ctx, &message, privateMessage, false, !privateMessage)
+	processed, err := b.processTelegramMessage(ctx, &message, false, openingCandidate)
 	if err != nil {
 		return
 	}
 
-	if !privateMessage && isNewUser && processed.SpamScore > b.config.Threshold {
+	if !privateMessage && processed.SpamScore > b.config.Threshold {
 		b.unwatchMessageForEdits(ctx, &message)
 	}
 }
@@ -217,13 +220,13 @@ func (b *Bot) handleEditedMessage(tgMessage *tgbotapi.Message, me *tgbotapi.User
 		return
 	}
 	if !watched {
-		if !b.isEligibleForEditCheck(ctx, &message) {
+		if eligible, _ := b.newUserStatus(ctx, &message); !eligible {
 			return
 		}
 		b.watchMessageForEdits(ctx, &message)
 	}
 
-	_, err = b.processTelegramMessage(ctx, &message, false, true, false)
+	_, err = b.processTelegramMessage(ctx, &message, true, false)
 	if err != nil {
 		return
 	}
@@ -248,21 +251,23 @@ func (b *Bot) isWhitelistedChannel(channelID int64) bool {
 	return len(b.whitelistChannels) == 0 || b.whitelistChannels[channelID]
 }
 
-func (b *Bot) isNewUser(ctx context.Context, message *structs.Message) bool {
+func (b *Bot) newUserStatus(ctx context.Context, message *structs.Message) (eligible, openingCandidate bool) {
 	channelID := message.ChannelID
 	key := fmt.Sprintf("%d:%d", message.UserID, channelID)
 	count, err := b.redis.Get(ctx, key).Int()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		b.logger.Error("Error retrieving count from Redis", "error", err)
-		return false
+		return false, false
 	}
-	return count < b.config.NewUserThreshold
+	// Snapshot before scoring: concurrent openings may both qualify, regardless of which verdict returns first.
+	return count < b.config.NewUserThreshold, count == 0
 }
 
-func (b *Bot) processTelegramMessage(ctx context.Context, message *structs.Message, privateMessage bool, isEdit bool, useCache bool) (structs.SpamCheckResult, error) {
+func (b *Bot) processTelegramMessage(ctx context.Context, message *structs.Message, isEdit, openingCandidate bool) (structs.SpamCheckResult, error) {
 	var processed structs.SpamCheckResult
 
-	processed, err := b.spamProcessor.CheckForSpam(ctx, message, useCache)
+	privateMessage := message.UserID == message.ChannelID
+	processed, err := b.spamProcessor.CheckForSpam(ctx, message, !privateMessage && !isEdit)
 	if err != nil {
 		b.logger.Error("Error checking for spam after retries", "error", err)
 		return structs.SpamCheckResult{}, err
@@ -287,14 +292,14 @@ func (b *Bot) processTelegramMessage(ctx context.Context, message *structs.Messa
 	)
 
 	if privateMessage {
-		b.sendCheckResultMessage("Checked", message, processed, time.Time{}, message.ChannelID, isEdit)
+		b.sendCheckResultMessage("Checked", message, processed, time.Time{}, message.ChannelID, isEdit, shadowReport{})
 		return processed, nil
 	}
 	if processed.SpamScore <= b.config.Threshold {
 		if !isEdit {
 			b.incrementUserMessageCount(message)
 		}
-		b.forwardMessageToLogChannel(message, processed, false, isEdit)
+		b.forwardMessageToLogChannel(ctx, message, processed, openingCandidate, isEdit)
 	} else {
 		b.incrementStat(message.ChannelID, consts.StatKeySpamCount)
 		b.handleSpamMessage(message, b.checkAdminRights(message.ChannelID, b.api.Self.ID), processed, isEdit)
@@ -317,7 +322,7 @@ func (b *Bot) incrementUserMessageCount(message *structs.Message) {
 	ctx := context.Background()
 	channelID := message.ChannelID
 	key := fmt.Sprintf("%d:%d", message.UserID, channelID)
-	if _, err := b.redis.Incr(ctx, key).Result(); err != nil {
+	if err := b.redis.Incr(ctx, key).Err(); err != nil {
 		b.logger.Error("Error incrementing count in Redis", "error", err)
 	}
 }
@@ -349,47 +354,49 @@ func (b *Bot) editWatchKey(channelID int64, messageID int64) string {
 	return fmt.Sprintf("%s%d:%d", consts.RedisEditWatchKeyPrefix, channelID, messageID)
 }
 
-func (b *Bot) isEligibleForEditCheck(ctx context.Context, message *structs.Message) bool {
-	// Keep edit checks aligned with the same "new user" rule used for new messages.
-	return b.isNewUser(ctx, message)
-}
+const telegramTextLimit = 4096
 
-func (b *Bot) sendCheckResultMessage(action string, message *structs.Message, processed structs.SpamCheckResult, deletedTime time.Time, channelID int64, isEdit bool) {
+func (b *Bot) sendCheckResultMessage(action string, message *structs.Message, processed structs.SpamCheckResult, deletedTime time.Time, channelID int64, isEdit bool, shadow shadowReport) {
 	if isEdit {
 		action = "✏️ Edit " + action
 	}
-	logMessage := fmt.Sprintf("%s:\nUser ID: %d\nChannel ID: %d\nSpam Score: %.2f / %.2f \nReasoning: \n%s", action, message.UserID, message.ChannelID, processed.SpamScore, b.config.Threshold, processed.Reasoning)
+	header := fmt.Sprintf("%s:\nUser ID: %d\nChannel ID: %d\nSpam Score: %.2f / %.2f\n%sReasoning: \n", action, message.UserID, message.ChannelID, processed.SpamScore, b.config.Threshold, shadow.summary())
+	var timing string
 	if !deletedTime.IsZero() {
-
-		logMessage += fmt.Sprintf(
+		timing = fmt.Sprintf(
 			"\nTime to delete: %s/%s seconds",
 			formatDuration(message.ReceivedAt.UTC().Sub(message.MessageTime)),
 			formatDuration(deletedTime.UTC().Sub(message.MessageTime)),
 		)
 	}
 
-	logMsg := tgbotapi.NewMessage(channelID, logMessage)
+	budget := telegramTextLimit - utf8.RuneCountInString(timing)
+	logMsg := tgbotapi.NewMessage(channelID, clipped(header+processed.Reasoning, budget)+timing)
+	logMsg.LinkPreviewOptions.IsDisabled = true
+	if shadow.replyID != 0 {
+		logMsg.ReplyParameters = tgbotapi.ReplyParameters{MessageID: shadow.replyID, AllowSendingWithoutReply: true}
+	}
 	if _, err := b.api.Send(logMsg); err != nil {
 		b.logger.Error("Failed to send log message to log channel", "error", err, "channelID", channelID)
 	}
 }
 
-func (b *Bot) forwardMessageToLogChannel(message *structs.Message, processed structs.SpamCheckResult, isSpam bool, isEdit bool) {
+func (b *Bot) forwardMessageToLogChannel(ctx context.Context, message *structs.Message, processed structs.SpamCheckResult, first, isEdit bool) {
 	if logChannelID, exists := b.config.LogChannels[message.ChannelID]; exists {
 		forwardMsg := tgbotapi.NewForward(logChannelID, message.ChannelID, int(message.MessageID))
-		if _, err := b.api.Send(forwardMsg); err != nil {
+		forwarded, err := b.api.Send(forwardMsg)
+		if err != nil {
 			b.logger.Error("Failed to forward message to log channel", "error", err, "messageID", message.MessageID, "logChannelID", logChannelID)
 		}
 
 		action := "✅ New user check"
-		if isSpam {
-			action = "🤡 Spam detected and deleted"
-		}
-		if isEdit && !isSpam {
+		if isEdit {
 			action = "Check"
 		}
 
-		b.sendCheckResultMessage(action, message, processed, time.Time{}, logChannelID, isEdit)
+		shadow := b.inspectOpening(ctx, message, first)
+		shadow.replyID = forwarded.MessageID
+		b.sendCheckResultMessage(action, message, processed, time.Time{}, logChannelID, isEdit, shadow)
 	}
 }
 
@@ -470,7 +477,7 @@ func (b *Bot) handleSpamMessage(message *structs.Message, adminRights AdminRight
 	if !processed.FromCache || userWasRestricted {
 		if logChannelID, exists := b.config.LogChannels[message.ChannelID]; exists {
 
-			b.sendCheckResultMessage(action, message, processed, deletedTime, logChannelID, isEdit)
+			b.sendCheckResultMessage(action, message, processed, deletedTime, logChannelID, isEdit, shadowReport{})
 		}
 	}
 }

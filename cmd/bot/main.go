@@ -17,13 +17,8 @@ import (
 	"github.com/ailabhub/giraffe-spam-crasher/internal/bot"
 	"github.com/ailabhub/giraffe-spam-crasher/internal/history"
 	"github.com/ailabhub/giraffe-spam-crasher/internal/spam/processor"
-	"github.com/ailabhub/giraffe-spam-crasher/internal/structs"
 	"github.com/redis/go-redis/v9"
 )
-
-type AIProvider interface {
-	ProcessMessage(ctx context.Context, message *structs.Message) (string, error)
-}
 
 func main() { //nolint:gocyclo,gocognit
 	// get build information embedded in the running binary
@@ -130,7 +125,7 @@ func main() { //nolint:gocyclo,gocognit
 
 	// Read API key from environment variable
 	var apiKey string
-	var provider AIProvider
+	var provider *ai.AnthropicProvider
 	rateLimit := 0.0
 	switch *apiProvider {
 	// case "openai":
@@ -170,7 +165,7 @@ func main() { //nolint:gocyclo,gocognit
 
 	spamProcessor := processor.NewSpamProcessor(provider, rdb)
 
-	bot, err := bot.New(rdb, spamProcessor, &bot.Config{
+	bot, err := bot.New(rdb, spamProcessor, provider, &bot.Config{
 		Threshold:         *threshold,
 		NewUserThreshold:  *newUserThreshold,
 		WhitelistChannels: whitelistChannels,

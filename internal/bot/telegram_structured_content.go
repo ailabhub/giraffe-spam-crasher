@@ -75,18 +75,29 @@ func externalReplyChecklistSummary(reply *tgbotapi.ExternalReplyInfo) string {
 	return checklistSummary(reply.Checklist)
 }
 
+type richView bool
+
+const (
+	visibleView    richView = false
+	moderationView richView = true // Include hidden link targets and media metadata.
+)
+
 func richMessageSummary(message *tgbotapi.RichMessage) string {
+	if text := moderationView.richMessageText(message); text != "" {
+		return "RICH_MESSAGE:\n" + text
+	}
+	return ""
+}
+
+func (view richView) richMessageText(message *tgbotapi.RichMessage) string {
 	root := normalizedRichMessage(message)
 	if root == nil {
 		return ""
 	}
 
 	var lines []string
-	appendRichBlocks(&lines, root["blocks"])
-	if len(lines) == 0 {
-		return ""
-	}
-	return "RICH_MESSAGE:\n" + strings.Join(lines, "\n")
+	view.appendRichBlocks(&lines, root["blocks"])
+	return strings.Join(lines, "\n")
 }
 
 func normalizedRichMessage(message *tgbotapi.RichMessage) map[string]any {
@@ -106,17 +117,17 @@ func normalizedRichMessage(message *tgbotapi.RichMessage) map[string]any {
 	return root
 }
 
-func appendRichBlocks(lines *[]string, value any) {
+func (view richView) appendRichBlocks(lines *[]string, value any) {
 	blocks, ok := value.([]any)
 	if !ok {
 		return
 	}
 	for _, block := range blocks {
-		appendRichBlock(lines, block)
+		view.appendRichBlock(lines, block)
 	}
 }
 
-func appendRichBlock(lines *[]string, value any) {
+func (view richView) appendRichBlock(lines *[]string, value any) {
 	block, ok := value.(map[string]any)
 	if !ok {
 		return
@@ -125,44 +136,48 @@ func appendRichBlock(lines *[]string, value any) {
 	blockType, _ := block["type"].(string)
 	switch blockType {
 	case "paragraph", "heading", "pre", "footer", "thinking":
-		appendRichLine(lines, richText(block["text"]))
+		appendRichLine(lines, view.richText(block["text"]))
 	case "mathematical_expression":
 		appendRichLine(lines, stringValue(block["expression"]))
 	case "list":
-		appendRichList(lines, block["items"])
+		view.appendRichList(lines, block["items"])
 	case "blockquote":
-		appendRichBlocks(lines, block["blocks"])
-		appendRichLine(lines, richText(block["credit"]))
+		view.appendRichBlocks(lines, block["blocks"])
+		appendRichLine(lines, view.richText(block["credit"]))
 	case "pullquote":
-		appendRichLine(lines, richText(block["text"]))
-		appendRichLine(lines, richText(block["credit"]))
+		appendRichLine(lines, view.richText(block["text"]))
+		appendRichLine(lines, view.richText(block["credit"]))
 	case "collage", "slideshow":
-		appendRichBlocks(lines, block["blocks"])
-		appendRichCaption(lines, block["caption"])
+		view.appendRichBlocks(lines, block["blocks"])
+		view.appendRichCaption(lines, block["caption"])
 	case "table":
-		appendRichTable(lines, block["cells"])
-		appendRichLine(lines, richText(block["caption"]))
+		view.appendRichTable(lines, block["cells"])
+		appendRichLine(lines, view.richText(block["caption"]))
 	case "details":
-		appendRichLine(lines, richText(block["summary"]))
-		appendRichBlocks(lines, block["blocks"])
+		appendRichLine(lines, view.richText(block["summary"]))
+		view.appendRichBlocks(lines, block["blocks"])
 	case "map":
-		appendRichMap(lines, block["location"])
-		appendRichCaption(lines, block["caption"])
+		if view == moderationView {
+			appendRichMap(lines, block["location"])
+		}
+		view.appendRichCaption(lines, block["caption"])
 	case "animation", "audio", "photo", "video", "voice_note":
-		appendRichLine(lines, "MEDIA: "+blockType)
-		appendRichCaption(lines, block["caption"])
+		if view == moderationView {
+			appendRichLine(lines, "MEDIA: "+blockType)
+		}
+		view.appendRichCaption(lines, block["caption"])
 	case "divider", "anchor":
 		return
 	default:
 		// Preserve useful content from block types added by future Bot API versions.
-		appendRichLine(lines, richText(block["text"]))
-		appendRichLine(lines, richText(block["summary"]))
-		appendRichBlocks(lines, block["blocks"])
-		appendRichCaption(lines, block["caption"])
+		appendRichLine(lines, view.richText(block["text"]))
+		appendRichLine(lines, view.richText(block["summary"]))
+		view.appendRichBlocks(lines, block["blocks"])
+		view.appendRichCaption(lines, block["caption"])
 	}
 }
 
-func appendRichList(lines *[]string, value any) {
+func (view richView) appendRichList(lines *[]string, value any) {
 	items, ok := value.([]any)
 	if !ok {
 		return
@@ -175,20 +190,20 @@ func appendRichList(lines *[]string, value any) {
 		}
 
 		var itemLines []string
-		appendRichBlocks(&itemLines, item["blocks"])
+		view.appendRichBlocks(&itemLines, item["blocks"])
 		if len(itemLines) == 0 {
 			continue
 		}
 
 		label := strings.TrimSpace(stringValue(item["label"]))
-		if label == "" {
+		if label == "" && view == moderationView {
 			label = "-"
 		}
-		*lines = append(*lines, label+" "+strings.Join(itemLines, " "))
+		appendRichLine(lines, label+" "+strings.Join(itemLines, " "))
 	}
 }
 
-func appendRichTable(lines *[]string, value any) {
+func (view richView) appendRichTable(lines *[]string, value any) {
 	rows, ok := value.([]any)
 	if !ok {
 		return
@@ -206,23 +221,27 @@ func appendRichTable(lines *[]string, value any) {
 			if !ok {
 				continue
 			}
-			if text := strings.TrimSpace(richText(cell["text"])); text != "" {
+			if text := strings.TrimSpace(view.richText(cell["text"])); text != "" {
 				cellTexts = append(cellTexts, text)
 			}
 		}
 		if len(cellTexts) > 0 {
-			*lines = append(*lines, strings.Join(cellTexts, " | "))
+			separator := " "
+			if view == moderationView {
+				separator = " | "
+			}
+			*lines = append(*lines, strings.Join(cellTexts, separator))
 		}
 	}
 }
 
-func appendRichCaption(lines *[]string, value any) {
+func (view richView) appendRichCaption(lines *[]string, value any) {
 	caption, ok := value.(map[string]any)
 	if !ok {
 		return
 	}
-	appendRichLine(lines, richText(caption["text"]))
-	appendRichLine(lines, richText(caption["credit"]))
+	appendRichLine(lines, view.richText(caption["text"]))
+	appendRichLine(lines, view.richText(caption["credit"]))
 }
 
 func appendRichMap(lines *[]string, value any) {
@@ -237,7 +256,7 @@ func appendRichMap(lines *[]string, value any) {
 	}
 }
 
-func richText(value any) string {
+func (view richView) richText(value any) string {
 	switch value := value.(type) {
 	case nil:
 		return ""
@@ -246,12 +265,26 @@ func richText(value any) string {
 	case []any:
 		var builder strings.Builder
 		for _, part := range value {
-			builder.WriteString(richText(part))
+			builder.WriteString(view.richText(part))
 		}
 		return builder.String()
 	case map[string]any:
-		visibleText := richText(value["text"])
-		typeName, _ := value["type"].(string)
+		return view.inlineText(value)
+	default:
+		return ""
+	}
+}
+
+func (view richView) inlineText(value map[string]any) string {
+	typeName := stringValue(value["type"])
+	switch typeName {
+	case "custom_emoji":
+		return stringValue(value["alternative_text"])
+	case "mathematical_expression":
+		return stringValue(value["expression"])
+	}
+	visibleText := view.richText(value["text"])
+	if view == moderationView {
 		switch typeName {
 		case "url":
 			return textWithTarget(visibleText, stringValue(value["url"]))
@@ -266,15 +299,9 @@ func richText(value any) string {
 			if username != "" {
 				return textWithTarget(visibleText, "@"+username)
 			}
-		case "custom_emoji":
-			return stringValue(value["alternative_text"])
-		case "mathematical_expression":
-			return stringValue(value["expression"])
 		}
-		return visibleText
-	default:
-		return ""
 	}
+	return visibleText
 }
 
 func textWithTarget(text, target string) string {
