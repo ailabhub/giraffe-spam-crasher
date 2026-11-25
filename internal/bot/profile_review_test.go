@@ -18,6 +18,12 @@ import (
 	"github.com/ailabhub/giraffe-spam-crasher/internal/structs"
 )
 
+const (
+	methodGetMe    = "getMe"
+	methodGetChat  = "getChat"
+	methodGetPosts = "getUserPersonalChatMessages"
+)
+
 type profileHTTP func(*http.Request) (*http.Response, error)
 
 func (f profileHTTP) Do(r *http.Request) (*http.Response, error) { return f(r) }
@@ -34,7 +40,7 @@ func testProfileAPI(t *testing.T, client profileHTTP) *tgbotapi.BotAPI {
 type stubReviewer struct {
 	meaning float64
 	calls   int
-	channel structs.ProfileChannel
+	profile structs.Profile
 	err     error
 }
 
@@ -43,9 +49,9 @@ func (s *stubReviewer) MeaningScore(context.Context, string) (float64, error) {
 	return s.meaning, nil
 }
 
-func (s *stubReviewer) AssessChannel(_ context.Context, _, _ string, c structs.ProfileChannel) (float64, error) {
-	s.channel = c
-	return 0.95, s.err
+func (s *stubReviewer) AssessProfile(_ context.Context, _, _ string, p structs.Profile) (string, error) {
+	s.profile = p
+	return structs.ProfileSpam, s.err
 }
 
 func opening() *structs.Message {
@@ -60,11 +66,13 @@ func TestShadowReportInModeratorChannel(t *testing.T) {
 		methods = append(methods, method)
 		var result string
 		switch method {
-		case "getMe":
+		case methodGetMe:
 			result = `{"id":2,"is_bot":true}`
 		case "forwardMessage":
 			result = `{"message_id":12}`
-		case "getUserPersonalChatMessages":
+		case methodGetChat:
+			result = `{"bio":"test bio"}`
+		case methodGetPosts:
 			if r.FormValue("user_id") != "42" || r.FormValue("limit") != "1" {
 				t.Fatal("unexpected channel lookup", r.Form)
 			}
@@ -84,10 +92,10 @@ func TestShadowReportInModeratorChannel(t *testing.T) {
 	s := &stubReviewer{meaning: 0.05}
 	b := Bot{api: api, logger: slog.Default(), config: &Config{Threshold: 0.59, LogChannels: map[int64]int64{-10: -20}}, profileReviewer: s, reviewSlots: make(chan struct{}, 1)}
 	b.forwardMessageToLogChannel(t.Context(), opening(), structs.SpamCheckResult{SpamScore: 0.10}, true, false)
-	if len(report) != 1 || s.channel != (structs.ProfileChannel{Title: "Phone shop", Post: "sale"}) || len(methods) != 4 {
-		t.Fatalf("report = %v, channel = %+v, methods = %v", report, s.channel, methods)
+	if len(report) != 1 || s.profile != (structs.Profile{Title: "Phone shop", Post: "sale", Bio: "test bio"}) || len(methods) != 5 {
+		t.Fatalf("report = %v, profile = %+v, methods = %v", report, s.profile, methods)
 	}
-	for _, want := range []string{"New user check", "Spam Score: 0.10 / 0.59", "Meaning score: 0.05", "Profile channel (shadow only): 0.95 (title and post) | Phone shop"} {
+	for _, want := range []string{"New user check", "Spam Score: 0.10 / 0.59", "Meaning score: 0.05", "Profile decision (shadow only): spam\n"} {
 		if !strings.Contains(report[0], want) {
 			t.Errorf("missing %q in %q", want, report[0])
 		}
@@ -156,24 +164,30 @@ func TestStandalonePhotoCaption(t *testing.T) {
 }
 
 func TestShadowLookupFallback(t *testing.T) {
+	const noChannel = `{"ok":false,"error_code":400,"description":"Bad Request: USER_PERSONAL_CHANNEL_MISSING"}`
 	const unavailable = `{"ok":false,"error_code":400,"description":"not found"}`
 	const rateLimited = `{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":30}}`
+	const noPosts = `{"ok":true,"result":[]}`
+	const noPersonalChat = `{"ok":true,"result":{}}`
 	for _, tc := range []struct{ name, posts, chat, status string }{
-		{"empty", `{"ok":true,"result":[]}`, `{"ok":true,"result":{}}`, "no visible channel content"},
-		{"missing", unavailable, unavailable, "profile data unavailable"},
-		{"title only", unavailable, `{"ok":true,"result":{"personal_chat":{"title":"Shop"}}}`, "0.95 (title only) | Shop"},
-		{"post only", `{"ok":true,"result":[{"text":"Sale"}]}`, unavailable, "0.95 (post only)"},
+		{"bio without channel", noChannel, `{"ok":true,"result":{"bio":"contact for wholesale"}}`, structs.ProfileSpam},
+		{"explicitly no channel", noChannel, noPersonalChat, noVisibleProfileData},
+		{"no posts and no linked channel", noPosts, noPersonalChat, noVisibleProfileData},
+		{"post lookup failed and no linked channel visible", unavailable, noPersonalChat, profileDataUnavailable},
+		{"lookup errors", unavailable, unavailable, profileDataUnavailable},
+		{"title only", unavailable, `{"ok":true,"result":{"personal_chat":{"title":"Shop"}}}`, structs.ProfileSpam},
+		{"post only", `{"ok":true,"result":[{"text":"Sale"}]}`, unavailable, structs.ProfileSpam},
 		{"post lookup rate-limited", rateLimited, "", profileRateLimitStatus},
-		{"title lookup rate-limited", `{"ok":true,"result":[]}`, rateLimited, profileRateLimitStatus},
+		{"title lookup rate-limited", noPosts, rateLimited, profileRateLimitStatus},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := testProfileAPI(t, func(r *http.Request) (*http.Response, error) {
-				body, ok := map[string]string{"getMe": `{"ok":true,"result":{}}`, "getChat": tc.chat, "getUserPersonalChatMessages": tc.posts}[path.Base(r.URL.Path)]
+				body, ok := map[string]string{methodGetMe: `{"ok":true,"result":{}}`, methodGetChat: tc.chat, methodGetPosts: tc.posts}[path.Base(r.URL.Path)]
 				if !ok {
 					return nil, fmt.Errorf("unexpected endpoint %s", r.URL.Path)
 				}
 				if body == "" {
-					t.Fatalf("unexpected fallback call %s after 429", r.URL.Path)
+					t.Fatalf("unexpected fallback call %s", r.URL.Path)
 				}
 				return &http.Response{Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
@@ -183,11 +197,50 @@ func TestShadowLookupFallback(t *testing.T) {
 			if r.status != tc.status {
 				t.Fatalf("unexpected report: %+v", r)
 			}
-			if s.channel != (structs.ProfileChannel{}) {
+			if s.profile != (structs.Profile{}) {
 				s.err = errors.New("review unavailable")
-				if failed := b.inspectOpening(t.Context(), opening(), true); failed.status != "channel assessment unavailable" {
+				if failed := b.inspectOpening(t.Context(), opening(), true); failed.status != "profile decision unavailable" {
 					t.Fatalf("unexpected error report: %+v", failed)
 				}
+			}
+		})
+	}
+}
+
+func TestProfileAvatarWithoutChannel(t *testing.T) {
+	for _, tc := range []struct {
+		name, photo, bio, status string
+		wantAvatar               bool
+	}{
+		{"avatar alone", "\xff\xd8\xff jpeg", "", structs.ProfileSpam, true},
+		{"broken avatar alone", "not an image", "", profileDataUnavailable, false},
+		{"broken avatar with bio", "not an image", "bio", structs.ProfileSpam, false},
+		{"oversized avatar", "\xff\xd8\xff" + strings.Repeat("x", 1<<20), "", profileDataUnavailable, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := testProfileAPI(t, func(r *http.Request) (*http.Response, error) {
+				body := ""
+				switch path.Base(r.URL.Path) {
+				case methodGetMe:
+					body = `{"ok":true,"result":{}}`
+				case methodGetPosts:
+					body = `{"ok":false,"error_code":400,"description":"Bad Request: USER_PERSONAL_CHANNEL_MISSING"}`
+				case methodGetChat:
+					body = fmt.Sprintf(`{"ok":true,"result":{"bio":%q,"photo":{"big_file_id":"avatar"}}}`, tc.bio)
+				case "getFile":
+					body = `{"ok":true,"result":{"file_path":"photos/profile.jpg"}}`
+				case "profile.jpg":
+					body = tc.photo
+				default:
+					t.Fatalf("unexpected Telegram action: %s", r.URL.Path)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			s := &stubReviewer{}
+			b := Bot{api: api, profileReviewer: s, reviewSlots: make(chan struct{}, 1)}
+			r := b.inspectOpening(t.Context(), opening(), true)
+			if r.status != tc.status || (s.profile.Avatar != nil) != tc.wantAvatar || s.profile.Bio != tc.bio {
+				t.Fatalf("status = %s, avatar = %t, bio = %q", r.status, s.profile.Avatar != nil, s.profile.Bio)
 			}
 		})
 	}

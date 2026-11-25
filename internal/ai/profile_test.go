@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -16,7 +18,8 @@ import (
 func TestShadowScoringRequests(t *testing.T) {
 	var logs bytes.Buffer
 	p := NewAnthropicProvider("test-key", "test-model", 0, "PRIMARY MODERATION RULES", slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	channel := structs.ProfileChannel{Title: "private example", Post: "Buy a phone"}
+	avatar := structs.Image{255, 216, 255, 1}
+	profile := structs.Profile{Title: "private example", Post: "Buy a phone", Bio: "private bio", Avatar: &avatar}
 	var response, key string
 	p.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		var payload structs.AnthropicRequest
@@ -24,7 +27,7 @@ func TestShadowScoringRequests(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = req.Body.Close()
-		assertShadowRequest(t, payload, key, p.prompt, channel.Title)
+		assertShadowRequest(t, payload, key, p.prompt, profile)
 		body := fmt.Sprintf(`{"content":[{"type":"text","text":%q}]}`, response)
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
@@ -38,28 +41,49 @@ func TestShadowScoringRequests(t *testing.T) {
 			t.Fatal("accepted", invalid)
 		}
 	}
-	key, response = "channel_score", `{"channel_score":0.95}`
-	out, err := p.AssessChannel(t.Context(), "DD", "example", channel)
-	if err != nil || out != 0.95 {
-		t.Fatalf("out %+v, error %v", out, err)
+	key = "decision"
+	for _, want := range []string{structs.ProfileSpam, structs.ProfilePass} {
+		response = fmt.Sprintf(`{"decision":%q}`, want)
+		if got, err := p.AssessProfile(t.Context(), "DD", "Sender", profile); err != nil || got != want {
+			t.Fatalf("decision = %q, error = %v", got, err)
+		}
+		profile.Avatar = nil
 	}
-	response = `{"channel_score":null}`
-	if _, err := p.AssessChannel(t.Context(), "DD", "example", channel); err == nil {
-		t.Fatal("accepted missing channel score")
+	for _, invalid := range []string{`{}`, `{"decision":null}`, `{"decision":"unknown"}`, `{"decision":0.95}`} {
+		response = invalid
+		if _, err := p.AssessProfile(t.Context(), "DD", "Sender", profile); err == nil {
+			t.Fatal("accepted invalid decision", invalid)
+		}
 	}
-	if strings.Contains(logs.String(), channel.Title) || strings.Contains(logs.String(), channel.Post) {
-		t.Fatal("raw channel contents in debug logs")
+	for _, sensitive := range []string{profile.Title, profile.Post, profile.Bio, avatar.ToAnthropicContent().Source.Data} {
+		if strings.Contains(logs.String(), sensitive) {
+			t.Fatal("profile data in debug logs")
+		}
 	}
 }
 
-func assertShadowRequest(t *testing.T, payload structs.AnthropicRequest, key, primaryPrompt, title string) {
+func assertShadowRequest(t *testing.T, payload structs.AnthropicRequest, key, primaryPrompt string, profile structs.Profile) {
 	t.Helper()
 	props := payload.OutputConfig.Format.Schema["properties"].(map[string]any)
 	input := payload.Messages[0].Content[0].Text
 	if _, ok := props[key]; !ok || len(props) != 1 || payload.System == "" || strings.Contains(payload.System, primaryPrompt) || payload.Temperature != 0 {
 		t.Fatal("unexpected shadow request", payload)
 	}
-	if (key == "channel_score") != strings.Contains(input, title) {
-		t.Fatal("channel context on wrong request", input)
+	if key == "decision" {
+		var fields map[string]string
+		want := map[string]string{"message_text": "DD", "sender_name": "Sender", "bio": profile.Bio, "channel_title": profile.Title, "latest_channel_post": profile.Post}
+		if err := json.Unmarshal([]byte(input), &fields); err != nil || !maps.Equal(fields, want) {
+			t.Fatal("incorrect profile input", input)
+		}
+		var images []structs.AnthropicContent
+		if profile.Avatar != nil {
+			images = append(images, profile.Avatar.ToAnthropicContent())
+		}
+		content := payload.Messages[0].Content
+		if len(content) != 1+len(images) || (len(images) != 0 && !reflect.DeepEqual(content[1:], images)) {
+			t.Fatal("incorrect avatar")
+		}
+	} else if input != `"DD"` {
+		t.Fatal("expected only the opening message", input)
 	}
 }

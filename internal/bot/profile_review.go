@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,7 +19,7 @@ const meaningTrigger = 0.05
 
 type profileReviewer interface {
 	MeaningScore(context.Context, string) (float64, error)
-	AssessChannel(context.Context, string, string, structs.ProfileChannel) (float64, error)
+	AssessProfile(context.Context, string, string, structs.Profile) (string, error)
 }
 
 // Only the moderator report carries these fields, never the cached moderation verdict.
@@ -37,7 +38,7 @@ func (r shadowReport) summary() string {
 	if status == "" {
 		status = "not checked"
 	}
-	return fmt.Sprintf("Meaning score: %s\nProfile channel (shadow only): %s\n", meaning, status)
+	return fmt.Sprintf("Meaning score: %s\nProfile decision (shadow only): %s\n", meaning, status)
 }
 
 func standaloneText(m *tgbotapi.Message) string {
@@ -83,67 +84,109 @@ func (b *Bot) inspectOpening(ctx context.Context, m *structs.Message, first bool
 		r.status = fmt.Sprintf("not triggered (meaning > %.2f)", meaningTrigger)
 		return r
 	}
-	channel, status := b.profileChannel(ctx, m.UserID)
+	profile, status := b.lookupProfile(ctx, m.UserID)
 	if status != "" {
 		r.status = status
 		return r
 	}
-	assessment, err := b.profileReviewer.AssessChannel(ctx, text, m.UserName, channel)
+	decision, err := b.profileReviewer.AssessProfile(ctx, text, m.UserName, profile)
 	if err != nil {
-		r.status = "channel assessment unavailable"
+		r.status = "profile decision unavailable"
 		return r
 	}
-	r.status = fmt.Sprintf("%.2f (%s)", assessment, channelInputs(channel))
-	if channel.Title != "" {
-		r.status += " | " + clipped(channel.Title, 100)
-	}
+	r.status = decision
 	return r
 }
 
-func channelInputs(c structs.ProfileChannel) string {
-	switch {
-	case c.Title == "":
-		return "post only"
-	case c.Post == "":
-		return "title only"
-	default:
-		return "title and post"
-	}
-}
-
-func (b *Bot) profileChannel(ctx context.Context, userID int64) (structs.ProfileChannel, string) {
-	var channel structs.ProfileChannel
+func (b *Bot) lookupProfile(ctx context.Context, userID int64) (structs.Profile, string) {
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	var profile structs.Profile
 	var posts []tgbotapi.Message
 	postErr := b.readProfile(ctx, tgbotapi.NewUserPersonalChatMessages(userID, 1), &posts)
 	if profileRateLimited(postErr) {
-		return channel, profileRateLimitStatus
+		return profile, profileRateLimitStatus
 	}
 	if postErr == nil && len(posts) > 0 {
 		post := posts[0]
-		channel.Title = clipped(strings.TrimSpace(post.Chat.Title), 128)
-		channel.Post = clipped(strings.TrimSpace(strings.Join([]string{post.Text, post.Caption, visibleView.richMessageText(post.RichMessage)}, "\n")), 600)
+		profile.Title = clipped(strings.TrimSpace(post.Chat.Title), 128)
+		profile.Post = clipped(strings.TrimSpace(strings.Join([]string{post.Text, post.Caption, visibleView.richMessageText(post.RichMessage)}, "\n")), 600)
 	}
-	if channel.Title == "" {
-		// The channel can be visible in the profile even when its latest post is unavailable.
-		var info tgbotapi.ChatFullInfo
-		err := b.readProfile(ctx, tgbotapi.ChatInfoConfig{ChatConfig: tgbotapi.ChatConfig{ChatID: userID}}, &info)
-		if profileRateLimited(err) && channel.Post == "" {
-			return channel, profileRateLimitStatus
+	var info tgbotapi.ChatFullInfo
+	infoErr := b.readProfile(ctx, tgbotapi.ChatInfoConfig{ChatConfig: tgbotapi.ChatConfig{ChatID: userID}}, &info)
+	if infoErr == nil {
+		profile.Bio = clipped(strings.TrimSpace(info.Bio), 512)
+		if profile.Title == "" && info.PersonalChat != nil {
+			profile.Title = clipped(strings.TrimSpace(info.PersonalChat.Title), 128)
 		}
-		if err == nil && info.PersonalChat != nil {
-			channel.Title = clipped(strings.TrimSpace(info.PersonalChat.Title), 128)
-		}
-		if channel == (structs.ProfileChannel{}) {
-			if err != nil || postErr != nil {
-				return channel, "profile data unavailable"
-			}
-			return channel, "no visible channel content"
+		if info.Photo != nil {
+			profile.Avatar, infoErr = b.profileAvatar(ctx, info.Photo)
 		}
 	}
-	return channel, ""
+	switch {
+	case profile != (structs.Profile{}):
+		return profile, ""
+	case profileRateLimited(infoErr):
+		return profile, profileRateLimitStatus
+	case infoErr != nil || (postErr != nil && !profileChannelMissing(postErr)):
+		return profile, profileDataUnavailable
+	default:
+		return profile, noVisibleProfileData
+	}
 }
 
-const profileRateLimitStatus = "profile lookup rate-limited by Telegram"
+const (
+	profileRateLimitStatus = "profile lookup rate-limited by Telegram"
+	noVisibleProfileData   = "no visible profile data"
+	profileDataUnavailable = "profile data unavailable"
+)
+
+func (b *Bot) profileAvatar(ctx context.Context, photo *tgbotapi.ChatPhoto) (*structs.Image, error) {
+	const limit = 1 << 20 // Telegram's large chat photo is 640x640.
+	id := photo.BigFileID
+	if id == "" {
+		id = photo.SmallFileID
+	}
+	if id == "" {
+		return nil, nil
+	}
+	var file tgbotapi.File
+	if err := b.readProfile(ctx, tgbotapi.FileConfig{FileID: id}, &file); err != nil {
+		return nil, err
+	}
+	if file.FilePath == "" || file.FileSize > limit {
+		return nil, errors.New("unavailable avatar file")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.api.FileURL(file), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := b.api.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New("avatar download failed")
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(data) > limit {
+		return nil, errors.New("invalid avatar data")
+	}
+	switch http.DetectContentType(data) {
+	case "image/jpeg", "image/png", "image/webp":
+		image := structs.Image(data)
+		return &image, nil
+	default:
+		return nil, errors.New("unsupported avatar format")
+	}
+}
+
+func profileChannelMissing(err error) bool {
+	var apiErr *tgbotapi.Error
+	return errors.As(err, &apiErr) && apiErr.Code == http.StatusBadRequest &&
+		strings.TrimPrefix(apiErr.Message, "Bad Request: ") == "USER_PERSONAL_CHANNEL_MISSING"
+}
 
 func profileRateLimited(err error) bool {
 	var apiErr *tgbotapi.Error
