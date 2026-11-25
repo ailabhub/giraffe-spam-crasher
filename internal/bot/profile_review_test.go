@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	tgbotapi "github.com/OvyFlash/telegram-bot-api"
 	"github.com/ailabhub/giraffe-spam-crasher/internal/structs"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -39,6 +41,7 @@ func testProfileAPI(t *testing.T, client profileHTTP) *tgbotapi.BotAPI {
 
 type stubReviewer struct {
 	meaning float64
+	verdict string
 	calls   int
 	profile structs.Profile
 	err     error
@@ -51,6 +54,9 @@ func (s *stubReviewer) MeaningScore(context.Context, string) (float64, error) {
 
 func (s *stubReviewer) AssessProfile(_ context.Context, _, _ string, p structs.Profile) (string, error) {
 	s.profile = p
+	if s.verdict != "" {
+		return s.verdict, s.err
+	}
 	return structs.ProfileSpam, s.err
 }
 
@@ -59,11 +65,40 @@ func opening() *structs.Message {
 		RawOriginal: &tgbotapi.Message{From: &tgbotapi.User{ID: 42}, Text: "DD"}}
 }
 
-func TestShadowReportInModeratorChannel(t *testing.T) {
-	var report, methods []string
-	client := profileHTTP(func(r *http.Request) (*http.Response, error) {
+type primaryResult struct{ structs.SpamCheckResult }
+
+func (p primaryResult) CheckForSpam(context.Context, *structs.Message, bool) (structs.SpamCheckResult, error) {
+	return p.SpamCheckResult, nil
+}
+
+type redisRecorder struct{ commands []string }
+
+func (*redisRecorder) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (*redisRecorder) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (r *redisRecorder) ProcessHook(redis.ProcessHook) redis.ProcessHook {
+	return func(_ context.Context, cmd redis.Cmder) error {
+		r.commands = append(r.commands, fmt.Sprintf("%s %v", cmd.Name(), cmd.Args()[1]))
+		return nil
+	}
+}
+
+const ban = "banChatMember"
+const restrict = "restrictChatMember"
+
+func requireForm(t *testing.T, r *http.Request, key, value string) {
+	t.Helper()
+	if r.FormValue(key) != value {
+		t.Fatalf("%s = %q, want %q", key, r.FormValue(key), value)
+	}
+}
+
+func moderationAPI(t *testing.T, banDenied bool, methods *[]string, report *string) *tgbotapi.BotAPI {
+	t.Helper()
+	return testProfileAPI(t, func(r *http.Request) (*http.Response, error) {
 		method := path.Base(r.URL.Path)
-		methods = append(methods, method)
+		*methods = append(*methods, method)
 		var result string
 		switch method {
 		case methodGetMe:
@@ -73,32 +108,88 @@ func TestShadowReportInModeratorChannel(t *testing.T) {
 		case methodGetChat:
 			result = `{"bio":"test bio"}`
 		case methodGetPosts:
-			if r.FormValue("user_id") != "42" || r.FormValue("limit") != "1" {
-				t.Fatal("unexpected channel lookup", r.Form)
-			}
+			requireForm(t, r, "user_id", "42")
+			requireForm(t, r, "limit", "1")
 			result = `[{"chat":{"title":"Phone shop"},"caption":"sale"}]`
+		case "deleteMessage":
+			requireForm(t, r, "chat_id", "-10")
+			requireForm(t, r, "message_id", "5")
+			result = "true"
+		case ban, restrict:
+			requireForm(t, r, "chat_id", "-10")
+			requireForm(t, r, "user_id", "42")
+			if banDenied {
+				return &http.Response{Body: io.NopCloser(strings.NewReader(`{"ok":false,"error_code":403,"description":"Forbidden"}`))}, nil
+			}
+			result = "true"
 		case "sendMessage":
 			if r.FormValue("chat_id") != "-20" || !strings.Contains(r.FormValue("reply_parameters"), `"message_id":12`) {
-				t.Fatal("report not attached to forwarded message in moderator channel", r.Form)
+				t.Fatal("wrong report target", r.Form)
 			}
-			report = append(report, r.FormValue("text"))
+			*report = r.FormValue("text")
 			result = `{"message_id":13}`
 		default:
-			t.Fatalf("unexpected Telegram action: %s", method)
+			t.Fatalf("unexpected action: %s", method)
 		}
 		return &http.Response{Body: io.NopCloser(strings.NewReader(`{"ok":true,"result":` + result + "}"))}, nil
 	})
-	api := testProfileAPI(t, client)
-	s := &stubReviewer{meaning: 0.05}
-	b := Bot{api: api, logger: slog.Default(), config: &Config{Threshold: 0.59, LogChannels: map[int64]int64{-10: -20}}, profileReviewer: s, reviewSlots: make(chan struct{}, 1)}
-	b.forwardMessageToLogChannel(t.Context(), opening(), structs.SpamCheckResult{SpamScore: 0.10}, true, false)
-	if len(report) != 1 || s.profile != (structs.Profile{Title: "Phone shop", Post: "sale", Bio: "test bio"}) || len(methods) != 5 {
-		t.Fatalf("report = %v, profile = %+v, methods = %v", report, s.profile, methods)
-	}
-	for _, want := range []string{"New user check", "Spam Score: 0.10 / 0.59", "Meaning score: 0.05", "Profile decision (shadow only): spam\n"} {
-		if !strings.Contains(report[0], want) {
-			t.Errorf("missing %q in %q", want, report[0])
-		}
+}
+
+func TestProfileModeration(t *testing.T) {
+	for _, tc := range []struct {
+		name, decision, sanction, report                               string
+		autoBan, cached, primarySpam, reviewError, noRights, banDenied bool
+	}{
+		{name: "profile spam", autoBan: true, sanction: ban, report: "Profile decision: spam"},
+		{name: "cached primary pass", autoBan: true, cached: true, sanction: ban, report: "User banned"},
+		{name: "shadow mode", report: "Profile decision (shadow only): spam"},
+		{name: "profile pass", autoBan: true, decision: structs.ProfilePass, report: "Profile decision: pass"},
+		{name: "failed review", autoBan: true, reviewError: true, report: profileDecisionUnavailable},
+		{name: "missing rights", autoBan: true, noRights: true, report: "User not banned: missing permissions"},
+		{name: "telegram refused ban", autoBan: true, banDenied: true, sanction: ban, report: "User ban failed"},
+		{name: "primary spam unchanged", autoBan: true, primarySpam: true, sanction: restrict, report: "Profile decision: not checked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var methods []string
+			var report string
+			api := moderationAPI(t, tc.banDenied, &methods, &report)
+			rdb := redis.NewClient(&redis.Options{})
+			t.Cleanup(func() { _ = rdb.Close() })
+			rec := &redisRecorder{}
+			rdb.AddHook(rec)
+			s := &stubReviewer{meaning: 0.05, verdict: tc.decision}
+			if tc.reviewError {
+				s.err = errors.New("unavailable")
+			}
+			primary := primaryResult{structs.SpamCheckResult{SpamScore: 0.05, FromCache: tc.cached}}
+			if tc.primarySpam {
+				primary.SpamScore = 0.9
+			}
+			b := Bot{api: api, redis: rdb, spamProcessor: primary, logger: slog.Default(), config: &Config{Threshold: 0.59, ProfileAutoBan: tc.autoBan, LogChannels: map[int64]int64{-10: -20}}, profileReviewer: s, reviewSlots: make(chan struct{}, 1), adminCache: map[int64]AdminRights{-10: {CanDeleteMessages: !tc.noRights, CanRestrictMembers: !tc.noRights}}}
+			b.processTelegramMessage(t.Context(), opening(), false, true)
+			want := []string{methodGetMe}
+			if !tc.primarySpam {
+				want = append(want, methodGetPosts, methodGetChat)
+				if s.profile != (structs.Profile{Title: "Phone shop", Post: "sale", Bio: "test bio"}) {
+					t.Fatal("profile data missing")
+				}
+			}
+			want = append(want, "forwardMessage")
+			if tc.sanction != "" {
+				want = append(want, "deleteMessage", tc.sanction)
+			}
+			want = append(want, "sendMessage")
+			if !slices.Equal(methods, want) || !strings.Contains(report, tc.report) {
+				t.Fatalf("methods=%v, report=%s", methods, report)
+			}
+			if !tc.primarySpam && !strings.Contains(report, "Spam Score: 0.05 / 0.59") {
+				t.Fatal("primary score was overwritten")
+			}
+			spam := tc.sanction != "" || tc.noRights
+			if slices.Contains(rec.commands, "incr 42:-10") == spam || slices.Contains(rec.commands, "incr stats:spam_count:-10") != spam || slices.Contains(rec.commands, "del watch:msg:-10:5") != spam {
+				t.Fatalf("unexpected Redis commands: %v", rec.commands)
+			}
+		})
 	}
 }
 
@@ -194,12 +285,12 @@ func TestShadowLookupFallback(t *testing.T) {
 			s := &stubReviewer{}
 			b := Bot{api: api, profileReviewer: s, reviewSlots: make(chan struct{}, 1)}
 			r := b.inspectOpening(t.Context(), opening(), true)
-			if r.status != tc.status {
+			if r.outcome() != tc.status {
 				t.Fatalf("unexpected report: %+v", r)
 			}
 			if s.profile != (structs.Profile{}) {
 				s.err = errors.New("review unavailable")
-				if failed := b.inspectOpening(t.Context(), opening(), true); failed.status != "profile decision unavailable" {
+				if failed := b.inspectOpening(t.Context(), opening(), true); failed.status != profileDecisionUnavailable {
 					t.Fatalf("unexpected error report: %+v", failed)
 				}
 			}
@@ -239,7 +330,7 @@ func TestProfileAvatarWithoutChannel(t *testing.T) {
 			s := &stubReviewer{}
 			b := Bot{api: api, profileReviewer: s, reviewSlots: make(chan struct{}, 1)}
 			r := b.inspectOpening(t.Context(), opening(), true)
-			if r.status != tc.status || (s.profile.Avatar != nil) != tc.wantAvatar || s.profile.Bio != tc.bio {
+			if r.outcome() != tc.status || (s.profile.Avatar != nil) != tc.wantAvatar || s.profile.Bio != tc.bio {
 				t.Fatalf("status = %s, avatar = %t, bio = %q", r.status, s.profile.Avatar != nil, s.profile.Bio)
 			}
 		})
@@ -283,7 +374,7 @@ func TestModeratorReportLength(t *testing.T) {
 	})
 	b := Bot{api: api, logger: slog.Default(), config: &Config{}}
 	send := func(reason string) {
-		b.sendCheckResultMessage(action, m, structs.SpamCheckResult{Reasoning: reason}, m.MessageTime.Add(time.Second), -20, false, shadowReport{})
+		b.sendCheckResultMessage(action, m, structs.SpamCheckResult{Reasoning: reason}, m.MessageTime.Add(time.Second), -20, false, profileReport{})
 	}
 	send("")
 	const timing = "\nTime to delete: 0.0/1.0 seconds"

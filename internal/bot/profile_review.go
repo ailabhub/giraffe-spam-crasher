@@ -22,23 +22,38 @@ type profileReviewer interface {
 	AssessProfile(context.Context, string, string, structs.Profile) (string, error)
 }
 
-// Only the moderator report carries these fields, never the cached moderation verdict.
-type shadowReport struct {
-	meaning *float64
-	status  string
-	replyID int
+// The live profile decision must not be cached with the primary score.
+type profileReport struct {
+	meaning  *float64
+	decision string
+	status   string
+	replyID  int
 }
 
-func (r shadowReport) summary() string {
+func (r profileReport) shouldBan(autoBan bool) bool {
+	return autoBan && r.decision == structs.ProfileSpam
+}
+
+func (r profileReport) outcome() string {
+	if r.decision != "" {
+		return r.decision
+	}
+	if r.status != "" {
+		return r.status
+	}
+	return "not checked"
+}
+
+func (r profileReport) summary(autoBan bool) string {
 	meaning := "not measured"
 	if r.meaning != nil {
 		meaning = strconv.FormatFloat(*r.meaning, 'f', -1, 64)
 	}
-	status := r.status
-	if status == "" {
-		status = "not checked"
+	label := "Profile decision"
+	if !autoBan {
+		label += " (shadow only)"
 	}
-	return fmt.Sprintf("Meaning score: %s\nProfile decision (shadow only): %s\n", meaning, status)
+	return fmt.Sprintf("Meaning score: %s\n%s: %s\n", meaning, label, r.outcome())
 }
 
 func standaloneText(m *tgbotapi.Message) string {
@@ -56,8 +71,8 @@ func standaloneText(m *tgbotapi.Message) string {
 	return visibleView.richMessageText(m.RichMessage)
 }
 
-func (b *Bot) inspectOpening(ctx context.Context, m *structs.Message, first bool) shadowReport {
-	var r shadowReport
+func (b *Bot) inspectOpening(ctx context.Context, m *structs.Message, first bool) profileReport {
+	var r profileReport
 	if !first {
 		return r
 	}
@@ -91,10 +106,10 @@ func (b *Bot) inspectOpening(ctx context.Context, m *structs.Message, first bool
 	}
 	decision, err := b.profileReviewer.AssessProfile(ctx, text, m.UserName, profile)
 	if err != nil {
-		r.status = "profile decision unavailable"
+		r.status = profileDecisionUnavailable
 		return r
 	}
-	r.status = decision
+	r.decision = decision
 	return r
 }
 
@@ -136,9 +151,10 @@ func (b *Bot) lookupProfile(ctx context.Context, userID int64) (structs.Profile,
 }
 
 const (
-	profileRateLimitStatus = "profile lookup rate-limited by Telegram"
-	noVisibleProfileData   = "no visible profile data"
-	profileDataUnavailable = "profile data unavailable"
+	profileRateLimitStatus     = "profile lookup rate-limited by Telegram"
+	noVisibleProfileData       = "no visible profile data"
+	profileDecisionUnavailable = "profile decision unavailable"
+	profileDataUnavailable     = "profile data unavailable"
 )
 
 func (b *Bot) profileAvatar(ctx context.Context, photo *tgbotapi.ChatPhoto) (*structs.Image, error) {

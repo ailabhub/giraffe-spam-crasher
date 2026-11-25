@@ -21,7 +21,7 @@ func (p *AnthropicProvider) MeaningScore(ctx context.Context, text string) (floa
 	if err != nil {
 		return 0, err
 	}
-	body, err := p.shadowRequest(ctx, meaningPrompt, key, map[string]any{jsonSchemaTypeKey: "number"},
+	body, err := p.profileRequest(ctx, meaningPrompt, key, map[string]any{jsonSchemaTypeKey: "number"},
 		[]structs.AnthropicContent{{Type: structs.AnthropicText, Text: string(data)}})
 	if err != nil {
 		return 0, err
@@ -30,7 +30,7 @@ func (p *AnthropicProvider) MeaningScore(ctx context.Context, text string) (floa
 		Score *float64 `json:"meaning_score"`
 	}
 	if json.Unmarshal([]byte(body), &result) != nil || result.Score == nil || *result.Score < 0 || *result.Score > 1 {
-		return 0, errors.New("invalid shadow score")
+		return 0, errors.New("invalid meaning score")
 	}
 	return *result.Score, nil
 }
@@ -48,7 +48,7 @@ func (p *AnthropicProvider) AssessProfile(ctx context.Context, text, sender stri
 	if profile.Avatar != nil {
 		content = append(content, profile.Avatar.ToAnthropicContent())
 	}
-	body, err := p.shadowRequest(ctx, profilePrompt, "decision", map[string]any{jsonSchemaTypeKey: "string", "enum": []string{structs.ProfileSpam, structs.ProfilePass}}, content)
+	body, err := p.profileRequest(ctx, profilePrompt, "decision", map[string]any{jsonSchemaTypeKey: "string", "enum": []string{structs.ProfileSpam, structs.ProfilePass}}, content)
 	if err != nil {
 		return "", err
 	}
@@ -56,13 +56,13 @@ func (p *AnthropicProvider) AssessProfile(ctx context.Context, text, sender stri
 		Decision string `json:"decision"`
 	}
 	if json.Unmarshal([]byte(body), &result) != nil || (result.Decision != structs.ProfileSpam && result.Decision != structs.ProfilePass) {
-		return "", errors.New("invalid shadow decision")
+		return "", errors.New("invalid profile decision")
 	}
 	return result.Decision, nil
 }
 
-// These calls are observational: they never use the moderation prompt, cache or retries.
-func (p *AnthropicProvider) shadowRequest(ctx context.Context, prompt, key string, field map[string]any, content []structs.AnthropicContent) (string, error) {
+// These profile checks never use the moderation prompt, cache or retries.
+func (p *AnthropicProvider) profileRequest(ctx context.Context, prompt, key string, field map[string]any, content []structs.AnthropicContent) (string, error) {
 	if err := p.rateLimiter.Wait(ctx); err != nil {
 		return "", err
 	}
