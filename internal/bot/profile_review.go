@@ -15,7 +15,7 @@ import (
 	"github.com/ailabhub/giraffe-spam-crasher/internal/structs"
 )
 
-const meaningTrigger = 0.05
+const meaningTrigger = 0.10
 
 type profileReviewer interface {
 	MeaningScore(context.Context, string) (float64, error)

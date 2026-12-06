@@ -157,7 +157,7 @@ func TestProfileModeration(t *testing.T) {
 			t.Cleanup(func() { _ = rdb.Close() })
 			rec := &redisRecorder{}
 			rdb.AddHook(rec)
-			s := &stubReviewer{meaning: 0.05, verdict: tc.decision}
+			s := &stubReviewer{meaning: 0.10, verdict: tc.decision}
 			if tc.reviewError {
 				s.err = errors.New("unavailable")
 			}
@@ -194,7 +194,7 @@ func TestProfileModeration(t *testing.T) {
 }
 
 func TestShadowGate(t *testing.T) {
-	s := &stubReviewer{meaning: 0.051}
+	s := &stubReviewer{meaning: 0.101}
 	b := Bot{profileReviewer: s, reviewSlots: make(chan struct{}, 1)}
 	m := opening()
 	b.inspectOpening(t.Context(), m, false)
@@ -214,7 +214,7 @@ func TestShadowGate(t *testing.T) {
 		t.Fatal("ineligible message reached the reviewer")
 	}
 	r := b.inspectOpening(t.Context(), m, true)
-	if s.calls != 1 || r.meaning == nil || !strings.Contains(r.status, "not triggered") {
+	if s.calls != 1 || r.meaning == nil || r.status != "not triggered (meaning > 0.10)" {
 		t.Fatalf("unexpected report: %+v", r)
 	}
 }
