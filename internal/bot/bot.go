@@ -289,6 +289,7 @@ func (b *Bot) processTelegramMessage(ctx context.Context, message *structs.Messa
 	if processed.SpamScore <= b.config.Threshold {
 		if hasLog && !isEdit {
 			profile = b.inspectOpening(ctx, message, openingCandidate)
+			profile.log(ctx, b.logger, message, processed.SpamScore)
 		}
 		if !profile.shouldBan(b.config.ProfileAutoBan) {
 			if !isEdit {

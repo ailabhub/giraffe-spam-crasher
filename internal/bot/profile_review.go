@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,13 +20,15 @@ const meaningTrigger = 0.10
 
 type profileReviewer interface {
 	MeaningScore(context.Context, string) (float64, error)
-	AssessProfile(context.Context, string, string, structs.Profile) (string, error)
+	AssessProfile(context.Context, string, string, structs.Profile) (structs.ProfileAssessment, error)
 }
 
 // The live profile decision must not be cached with the primary score.
 type profileReport struct {
 	meaning  *float64
 	decision string
+	reason   string
+	sources  string
 	status   string
 	replyID  int
 }
@@ -54,6 +57,50 @@ func (r profileReport) summary(autoBan bool) string {
 		label += " (shadow only)"
 	}
 	return fmt.Sprintf("Meaning score: %s\n%s: %s\n", meaning, label, r.outcome())
+}
+
+// Keep diagnostic evidence out of the Telegram report and the moderation cache.
+func (r profileReport) log(ctx context.Context, logger *slog.Logger, m *structs.Message, primaryScore float64) {
+	attrs := []slog.Attr{
+		slog.Int64("userID", m.UserID), slog.Int64("channelID", m.ChannelID), slog.Int64("messageID", m.MessageID),
+		slog.Float64("primarySpamScore", primaryScore), slog.Float64("meaningThreshold", meaningTrigger),
+	}
+	if r.meaning != nil {
+		attrs = append(attrs, slog.Float64("meaningScore", *r.meaning))
+	}
+	if r.sources != "" {
+		attrs = append(attrs, slog.String("profileFields", r.sources))
+	}
+	if r.decision != "" {
+		reason := clipped(strings.Join(strings.Fields(r.reason), " "), 400)
+		if reason == "" {
+			reason = "model returned no explanation"
+		}
+		attrs = append(attrs, slog.String("decision", r.decision), slog.String("modelReason", reason))
+	} else {
+		attrs = append(attrs, slog.String("status", r.outcome()))
+	}
+	logger.LogAttrs(ctx, slog.LevelInfo, "Profile check result", attrs...)
+}
+
+func profileFields(p structs.Profile) string {
+	var fields []string
+	if p.Bio != "" {
+		fields = append(fields, "bio")
+	}
+	if p.Avatar != nil {
+		fields = append(fields, "avatar")
+	}
+	if p.Title != "" {
+		fields = append(fields, "channel_title")
+	}
+	if p.Post != "" {
+		fields = append(fields, "latest_channel_post")
+	}
+	if len(fields) == 0 {
+		return "none"
+	}
+	return strings.Join(fields, ",")
 }
 
 func standaloneText(m *tgbotapi.Message) string {
@@ -100,16 +147,17 @@ func (b *Bot) inspectOpening(ctx context.Context, m *structs.Message, first bool
 		return r
 	}
 	profile, status := b.lookupProfile(ctx, m.UserID)
+	r.sources = profileFields(profile)
 	if status != "" {
 		r.status = status
 		return r
 	}
-	decision, err := b.profileReviewer.AssessProfile(ctx, text, m.UserName, profile)
+	result, err := b.profileReviewer.AssessProfile(ctx, text, m.UserName, profile)
 	if err != nil {
 		r.status = profileDecisionUnavailable
 		return r
 	}
-	r.decision = decision
+	r.decision, r.reason = result.Decision, result.Reason
 	return r
 }
 

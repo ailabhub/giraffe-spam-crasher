@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,6 +43,7 @@ func testProfileAPI(t *testing.T, client profileHTTP) *tgbotapi.BotAPI {
 type stubReviewer struct {
 	meaning float64
 	verdict string
+	reason  string
 	calls   int
 	profile structs.Profile
 	err     error
@@ -52,12 +54,13 @@ func (s *stubReviewer) MeaningScore(context.Context, string) (float64, error) {
 	return s.meaning, nil
 }
 
-func (s *stubReviewer) AssessProfile(_ context.Context, _, _ string, p structs.Profile) (string, error) {
+func (s *stubReviewer) AssessProfile(_ context.Context, _, _ string, p structs.Profile) (structs.ProfileAssessment, error) {
 	s.profile = p
-	if s.verdict != "" {
-		return s.verdict, s.err
+	decision := s.verdict
+	if decision == "" {
+		decision = structs.ProfileSpam
 	}
-	return structs.ProfileSpam, s.err
+	return structs.ProfileAssessment{Decision: decision, Reason: s.reason}, s.err
 }
 
 func opening() *structs.Message {
@@ -217,6 +220,70 @@ func TestShadowGate(t *testing.T) {
 	if s.calls != 1 || r.meaning == nil || r.status != "not triggered (meaning > 0.10)" {
 		t.Fatalf("unexpected report: %+v", r)
 	}
+}
+
+func TestProfileDecisionLog(t *testing.T) {
+	for _, tc := range []struct {
+		decision string
+		err      error
+	}{
+		{decision: structs.ProfilePass}, {decision: structs.ProfileSpam}, {err: errors.New("API unavailable")},
+	} {
+		var logs bytes.Buffer
+		var methods []string
+		var report string
+		rdb := redis.NewClient(&redis.Options{})
+		t.Cleanup(func() { _ = rdb.Close() })
+		rdb.AddHook(&redisRecorder{})
+		reviewer := &stubReviewer{meaning: 0.05, verdict: tc.decision, reason: "Объяснение\nмодели.", err: tc.err}
+		b := Bot{
+			api: moderationAPI(t, false, &methods, &report), redis: rdb, logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+			spamProcessor:   primaryResult{structs.SpamCheckResult{SpamScore: 0.45, Reasoning: "primary reason"}},
+			config:          &Config{Threshold: 0.59, LogChannels: map[int64]int64{-10: -20}},
+			profileReviewer: reviewer, reviewSlots: make(chan struct{}, 1),
+		}
+		b.processTelegramMessage(t.Context(), opening(), false, true)
+		event := profileLogEvent(t, logs.String())
+		for key, want := range map[string]any{
+			"level": "INFO", "channelID": -10.0, "messageID": 5.0, "userID": 42.0, "primarySpamScore": 0.45,
+			"meaningScore": 0.05, "meaningThreshold": 0.10, "profileFields": "bio,channel_title,latest_channel_post",
+		} {
+			if event[key] != want {
+				t.Errorf("%s = %v, want %v", key, event[key], want)
+			}
+		}
+		if tc.err != nil {
+			if event["status"] != profileDecisionUnavailable || event["decision"] != nil || event["modelReason"] != nil {
+				t.Fatalf("failed check looks like a decision: %v", event)
+			}
+		} else if event["decision"] != tc.decision || event["modelReason"] != "Объяснение модели." {
+			t.Fatalf("missing model verdict or explanation: %v", event)
+		}
+		if strings.Contains(report, "Объяснение") || strings.Contains(logs.String(), "test bio") || strings.Contains(logs.String(), "Phone shop") || strings.Contains(logs.String(), "sale") {
+			t.Fatal("unexpected disclosure of profile data or model explanation")
+		}
+	}
+}
+
+func profileLogEvent(t *testing.T, logs string) map[string]any {
+	t.Helper()
+	var result map[string]any
+	for line := range strings.SplitSeq(strings.TrimSpace(logs), "\n") {
+		var event map[string]any
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event["msg"] == "Profile check result" {
+			if result != nil {
+				t.Fatal("duplicate profile log event")
+			}
+			result = event
+		}
+	}
+	if result == nil {
+		t.Fatal("missing profile log event")
+	}
+	return result
 }
 
 func TestStandaloneRichText(t *testing.T) {

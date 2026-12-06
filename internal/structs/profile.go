@@ -11,3 +11,8 @@ type Profile struct {
 	Post   string `json:"latest_channel_post,omitempty"`
 	Avatar *Image `json:"-"`
 }
+
+type ProfileAssessment struct {
+	Decision string `json:"decision"`
+	Reason   string `json:"reason"`
+}

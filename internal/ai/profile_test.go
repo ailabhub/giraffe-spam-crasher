@@ -41,11 +41,15 @@ func TestShadowScoringRequests(t *testing.T) {
 			t.Fatal("accepted", invalid)
 		}
 	}
-	key = "decision"
-	for _, want := range []string{structs.ProfileSpam, structs.ProfilePass} {
-		response = fmt.Sprintf(`{"decision":%q}`, want)
+	key = profileDecisionKey
+	for _, want := range []structs.ProfileAssessment{
+		{Decision: structs.ProfileSpam, Reason: "В посте предлагают купить телефон."},
+		{Decision: structs.ProfilePass, Reason: "В посте обсуждают телефон, но не предлагают его купить."},
+		{Decision: structs.ProfilePass},
+	} {
+		response = fmt.Sprintf(`{"decision":%q,"reason":%q}`, want.Decision, want.Reason)
 		if got, err := p.AssessProfile(t.Context(), "DD", "Sender", profile); err != nil || got != want {
-			t.Fatalf("decision = %q, error = %v", got, err)
+			t.Fatalf("assessment = %+v, error = %v", got, err)
 		}
 		profile.Avatar = nil
 	}
@@ -62,14 +66,29 @@ func TestShadowScoringRequests(t *testing.T) {
 	}
 }
 
+func assertProfileSchema(t *testing.T, schema map[string]any, key string) {
+	t.Helper()
+	props := schema["properties"].(map[string]any)
+	required := []any{key}
+	if key == profileDecisionKey {
+		required = append(required, "reason")
+		if !reflect.DeepEqual(props["reason"], map[string]any{"type": "string"}) {
+			t.Fatal("missing explanation schema", props)
+		}
+	}
+	if _, ok := props[key]; !ok || len(props) != len(required) || !reflect.DeepEqual(schema["required"], required) {
+		t.Fatal("unexpected profile schema", schema)
+	}
+}
+
 func assertShadowRequest(t *testing.T, payload structs.AnthropicRequest, key, primaryPrompt string, profile structs.Profile) {
 	t.Helper()
-	props := payload.OutputConfig.Format.Schema["properties"].(map[string]any)
+	assertProfileSchema(t, payload.OutputConfig.Format.Schema, key)
 	input := payload.Messages[0].Content[0].Text
-	if _, ok := props[key]; !ok || len(props) != 1 || payload.System == "" || strings.Contains(payload.System, primaryPrompt) || payload.Temperature != 0 {
+	if payload.System == "" || strings.Contains(payload.System, primaryPrompt) || payload.Temperature != 0 {
 		t.Fatal("unexpected shadow request", payload)
 	}
-	if key == "decision" {
+	if key == profileDecisionKey {
 		var fields map[string]string
 		want := map[string]string{"message_text": "DD", "sender_name": "Sender", "bio": profile.Bio, "channel_title": profile.Title, "latest_channel_post": profile.Post}
 		if err := json.Unmarshal([]byte(input), &fields); err != nil || !maps.Equal(fields, want) {
