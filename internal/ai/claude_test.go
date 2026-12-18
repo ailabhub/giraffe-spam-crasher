@@ -27,7 +27,7 @@ func TestAnthropicStructuredOutputSingleRequest(t *testing.T) {
 	provider := NewAnthropicProvider("test-key", "claude-sonnet-4-6", 0, "Classify spam.",
 		slog.New(slog.NewTextHandler(&logs, nil)))
 	calls := 0
-	const classification = `{"spam_score":0.25,"reasoning":"test result"}`
+	const classification = `{"spam_score":0.25,"value_score":0.02,"reasoning":"test result"}`
 	provider.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		calls++
 		if req.Method != http.MethodPost || req.URL.String() != "https://api.anthropic.com/v1/messages" {
@@ -78,9 +78,10 @@ func assertAnthropicOutputConfig(t *testing.T, config any) {
 		"type":"object",
 		"properties":{
 			"spam_score":{"type":"number","description":"Spam score from 0 to 1 inclusive; validated locally."},
+			"value_score":{"type":"number","description":"The sender's contribution to the conversation from 0 to 1. Greetings alone score near zero."},
 			"reasoning":{"type":"string"}
 		},
-		"required":["spam_score","reasoning"],
+		"required":["spam_score","value_score","reasoning"],
 		"additionalProperties":false
 	}}}`
 	var expected map[string]any

@@ -60,10 +60,14 @@ func (r profileReport) summary(autoBan bool) string {
 }
 
 // Keep diagnostic evidence out of the Telegram report and the moderation cache.
-func (r profileReport) log(ctx context.Context, logger *slog.Logger, m *structs.Message, primaryScore float64) {
+func (r profileReport) log(ctx context.Context, logger *slog.Logger, m *structs.Message, primary structs.SpamCheckResult) {
 	attrs := []slog.Attr{
 		slog.Int64("userID", m.UserID), slog.Int64("channelID", m.ChannelID), slog.Int64("messageID", m.MessageID),
-		slog.Float64("primarySpamScore", primaryScore), slog.Float64("meaningThreshold", meaningTrigger),
+		slog.Float64("primarySpamScore", primary.SpamScore), slog.Float64("meaningThreshold", meaningTrigger),
+		slog.Float64("valueThreshold", valueThreshold),
+	}
+	if primary.ValueScore != nil {
+		attrs = append(attrs, slog.Float64("valueScore", *primary.ValueScore))
 	}
 	if r.meaning != nil {
 		attrs = append(attrs, slog.Float64("meaningScore", *r.meaning))

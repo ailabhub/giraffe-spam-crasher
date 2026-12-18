@@ -32,26 +32,27 @@ func (s *SpamProcessor) getSpamScoreForMessage(ctx context.Context, message *str
 }
 
 func parseSpamClassification(response string) (structs.SpamCheckResult, error) {
-	var classification structs.SpamCheckResult
 	trimmed := strings.TrimSpace(response)
-
-	// Fast path: model returned plain JSON.
-	if err := json.Unmarshal([]byte(trimmed), &classification); err == nil {
-		return validateSpamClassification(classification)
+	candidates := []string{trimmed}
+	if !json.Valid([]byte(trimmed)) {
+		// Some unstructured responses include prose before the JSON.
+		candidates = extractJSONObjectCandidates(trimmed)
 	}
 
-	// Fallback: model returned prose + JSON. Extract JSON objects and pick one with spam_score.
-	candidates := extractJSONObjectCandidates(trimmed)
 	for _, candidate := range candidates {
-		var payload map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(candidate), &payload); err != nil {
+		var payload struct {
+			SpamScore  *float64        `json:"spam_score"`
+			ValueScore json.RawMessage `json:"value_score"`
+			Reasoning  string          `json:"reasoning"`
+		}
+		if err := json.Unmarshal([]byte(candidate), &payload); err != nil || payload.SpamScore == nil {
 			continue
 		}
-		if _, ok := payload["spam_score"]; !ok {
-			continue
-		}
-		if err := json.Unmarshal([]byte(candidate), &classification); err != nil {
-			continue
+		classification := structs.SpamCheckResult{SpamScore: *payload.SpamScore, Reasoning: payload.Reasoning}
+		// A missing or malformed value score must neither grant trust nor suppress spam moderation.
+		var value *float64
+		if json.Unmarshal(payload.ValueScore, &value) == nil && value != nil && *value >= 0 && *value <= 1 {
+			classification.ValueScore = value
 		}
 		return validateSpamClassification(classification)
 	}

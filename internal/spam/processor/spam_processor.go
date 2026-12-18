@@ -68,6 +68,11 @@ func (s *SpamProcessor) CheckForSpam(ctx context.Context, message *structs.Messa
 		return structs.SpamCheckResult{}, fmt.Errorf("retry.Do: %w", err)
 	}
 
+	if spamScore.ValueScore == nil {
+		slog.Warn("Value score unavailable", "channelID", message.ChannelID, "messageID", message.MessageID)
+		return spamScore, nil
+	}
+
 	cachedData, err := json.Marshal(spamScore)
 	if err != nil {
 		return structs.SpamCheckResult{}, fmt.Errorf("json.Marshal: %w", err)
@@ -84,23 +89,18 @@ func (s *SpamProcessor) CheckForSpam(ctx context.Context, message *structs.Messa
 func (s *SpamProcessor) getFromCache(ctx context.Context, message *structs.Message) (structs.SpamCheckResult, error) {
 	cacheKey := consts.RedisSpamCacheKey + message.Hash()
 	cachedResult, err := s.redis.Get(ctx, cacheKey).Result()
+	if errors.Is(err, redis.Nil) {
+		return structs.SpamCheckResult{}, nil
+	}
 	if err != nil {
-		if !errors.Is(err, redis.Nil) {
-			return structs.SpamCheckResult{}, fmt.Errorf("redis.Get: %w", err)
-		}
+		return structs.SpamCheckResult{}, fmt.Errorf("redis.Get: %w", err)
 	}
 
-	// Cache hit: Unmarshal and return the cached result
-	if err == nil {
-		var result structs.SpamCheckResult
-		err = json.Unmarshal([]byte(cachedResult), &result)
-		if err != nil {
-			return structs.SpamCheckResult{}, fmt.Errorf("json.Unmarshal: %w", err)
-		}
-		result.FromCache = true
-
-		return result, nil
+	result, err := parseSpamClassification(cachedResult)
+	if err != nil {
+		return structs.SpamCheckResult{}, fmt.Errorf("parse cached classification: %w", err)
 	}
-
-	return structs.SpamCheckResult{}, nil
+	// Re-score legacy cache entries once. An explicit zero is a valid cache hit.
+	result.FromCache = result.ValueScore != nil
+	return result, nil
 }

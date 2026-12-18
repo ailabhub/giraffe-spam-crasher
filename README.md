@@ -93,7 +93,7 @@ The bot can be configured using command-line flags or environment variables in t
   - Usage: `-spam-threshold=0.6`
   - Docker: `SPAM_THRESHOLD=0.6`
 
-- `NEW_USER_THRESHOLD`: Number of messages after which a user is no longer considered new
+- `NEW_USER_THRESHOLD` counts accepted contributions per user and chat. Each new message that passes moderation and scores at least 0.50 on `value_score` counts once. Greetings alone keep the user under review. Edits never earn trust.
   - Usage: `-new-user-threshold=1`
   - Docker: `NEW_USER_THRESHOLD=1`
 
@@ -109,6 +109,8 @@ The bot can be configured using command-line flags or environment variables in t
   - Usage: `-log-channels=-1001098030726:-1001089898989,-1001098030727:-1001089898990`
   - Docker: `LOG_CHANNELS=-1001098030726:-1001089898989,-1001098030727:-1001089898990`
 
+
+The primary prompt requests both `spam_score` and `value_score` in one call. Custom prompts should include both numbers in the range [0, 1]. Telegram reports show the value score and threshold. Missing or invalid value scores keep newcomers under review without affecting spam moderation. Existing trust counts are preserved.
 
 When using Docker, these configurations can be set in the `.env` file or passed as environment variables to the Docker container.
 

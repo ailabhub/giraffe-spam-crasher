@@ -250,9 +250,12 @@ func (b *Bot) newUserStatus(ctx context.Context, message *structs.Message) (elig
 		b.logger.Error("Error retrieving count from Redis", "error", err)
 		return false, false
 	}
-	// Snapshot before scoring: concurrent openings may both qualify, regardless of which verdict returns first.
-	return count < b.config.NewUserThreshold, count == 0
+	// A stored zero means the opening passed but hasn't earned trust yet.
+	// Snapshot before scoring so concurrent openings can both qualify.
+	return count < b.config.NewUserThreshold, errors.Is(err, redis.Nil)
 }
+
+const valueThreshold = 0.50
 
 func (b *Bot) processTelegramMessage(ctx context.Context, message *structs.Message, isEdit, openingCandidate bool) {
 	privateMessage := message.UserID == message.ChannelID
@@ -274,8 +277,12 @@ func (b *Bot) processTelegramMessage(ctx context.Context, message *structs.Messa
 		message.UserID,
 		"channelID",
 		message.ChannelID,
+		"messageID",
+		message.MessageID,
 		"spamScore",
 		processed.SpamScore,
+		"valueScore",
+		formatValueScore(processed.ValueScore),
 		"reasoning",
 		processed.Reasoning,
 	)
@@ -289,11 +296,11 @@ func (b *Bot) processTelegramMessage(ctx context.Context, message *structs.Messa
 	if processed.SpamScore <= b.config.Threshold {
 		if hasLog && !isEdit {
 			profile = b.inspectOpening(ctx, message, openingCandidate)
-			profile.log(ctx, b.logger, message, processed.SpamScore)
+			profile.log(ctx, b.logger, message, processed)
 		}
 		if !profile.shouldBan(b.config.ProfileAutoBan) {
 			if !isEdit {
-				b.incrementUserMessageCount(message)
+				b.recordAcceptedMessage(ctx, message, processed.ValueScore, openingCandidate)
 			}
 			if hasLog {
 				action := "✅ New user check"
@@ -324,12 +331,17 @@ func (b *Bot) downloadImage(url string) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
-func (b *Bot) incrementUserMessageCount(message *structs.Message) {
-	ctx := context.Background()
-	channelID := message.ChannelID
-	key := fmt.Sprintf("%d:%d", message.UserID, channelID)
-	if err := b.redis.Incr(ctx, key).Err(); err != nil {
-		b.logger.Error("Error incrementing count in Redis", "error", err)
+func (b *Bot) recordAcceptedMessage(ctx context.Context, message *structs.Message, value *float64, opening bool) {
+	key := fmt.Sprintf("%d:%d", message.UserID, message.ChannelID)
+	var err error
+	if value != nil && *value >= valueThreshold {
+		err = b.redis.Incr(ctx, key).Err()
+	} else if opening {
+		// Mark the first accepted message without overwriting a concurrent contribution.
+		err = b.redis.SetNX(ctx, key, 0, 0).Err()
+	}
+	if err != nil {
+		b.logger.Error("Error recording user message count", "error", err, "userID", message.UserID, "channelID", message.ChannelID)
 	}
 }
 
@@ -362,11 +374,20 @@ func (b *Bot) editWatchKey(channelID int64, messageID int64) string {
 
 const telegramTextLimit = 4096
 
+func formatValueScore(score *float64) string {
+	if score == nil {
+		return "not measured"
+	}
+	return fmt.Sprintf("%.2f", *score)
+}
+
 func (b *Bot) sendCheckResultMessage(action string, message *structs.Message, processed structs.SpamCheckResult, deletedTime time.Time, channelID int64, isEdit bool, profile profileReport) {
 	if isEdit {
 		action = "✏️ Edit " + action
 	}
-	header := fmt.Sprintf("%s:\nUser ID: %d\nChannel ID: %d\nSpam Score: %.2f / %.2f\n%sPrimary reasoning: \n", action, message.UserID, message.ChannelID, processed.SpamScore, b.config.Threshold, profile.summary(b.config.ProfileAutoBan))
+	header := fmt.Sprintf("%s:\nUser ID: %d\nChannel ID: %d\nSpam Score: %.2f / %.2f\nValue score: %s / %.2f\n%sPrimary reasoning: \n",
+		action, message.UserID, message.ChannelID, processed.SpamScore, b.config.Threshold,
+		formatValueScore(processed.ValueScore), valueThreshold, profile.summary(b.config.ProfileAutoBan))
 	var timing string
 	if !deletedTime.IsZero() {
 		timing = fmt.Sprintf(

@@ -28,7 +28,7 @@ func (p *AnthropicProvider) MeaningScore(ctx context.Context, text string) (floa
 	if err != nil {
 		return 0, err
 	}
-	body, err := p.profileRequest(ctx, meaningPrompt, map[string]any{key: map[string]any{jsonSchemaTypeKey: "number"}},
+	body, err := p.profileRequest(ctx, meaningPrompt, map[string]any{key: map[string]any{jsonSchemaTypeKey: schemaNumberType}},
 		[]structs.AnthropicContent{{Type: structs.AnthropicText, Text: string(data)}})
 	if err != nil {
 		return 0, err

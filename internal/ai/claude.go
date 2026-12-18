@@ -16,7 +16,10 @@ import (
 	"golang.org/x/time/rate"
 )
 
-const jsonSchemaTypeKey = "type"
+const (
+	jsonSchemaTypeKey = "type"
+	schemaNumberType  = "number"
+)
 
 type AnthropicProvider struct {
 	client      *http.Client
@@ -67,14 +70,18 @@ func (p *AnthropicProvider) ProcessMessage(ctx context.Context, message *structs
 					jsonSchemaTypeKey: "object",
 					"properties": map[string]any{
 						"spam_score": map[string]any{
-							jsonSchemaTypeKey: "number",
+							jsonSchemaTypeKey: schemaNumberType,
 							"description":     "Spam score from 0 to 1 inclusive; validated locally.",
+						},
+						"value_score": map[string]any{
+							jsonSchemaTypeKey: schemaNumberType,
+							"description":     "The sender's contribution to the conversation from 0 to 1. Greetings alone score near zero.",
 						},
 						"reasoning": map[string]any{
 							jsonSchemaTypeKey: "string",
 						},
 					},
-					"required":             []string{"spam_score", "reasoning"},
+					"required":             []string{"spam_score", "value_score", "reasoning"},
 					"additionalProperties": false,
 				},
 			},

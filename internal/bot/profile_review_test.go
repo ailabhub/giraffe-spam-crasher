@@ -164,7 +164,7 @@ func TestProfileModeration(t *testing.T) {
 			if tc.reviewError {
 				s.err = errors.New("unavailable")
 			}
-			primary := primaryResult{structs.SpamCheckResult{SpamScore: 0.05, FromCache: tc.cached}}
+			primary := primaryResult{structs.SpamCheckResult{SpamScore: 0.05, ValueScore: new(0.85), FromCache: tc.cached}}
 			if tc.primarySpam {
 				primary.SpamScore = 0.9
 			}
@@ -238,7 +238,7 @@ func TestProfileDecisionLog(t *testing.T) {
 		reviewer := &stubReviewer{meaning: 0.05, verdict: tc.decision, reason: "Объяснение\nмодели.", err: tc.err}
 		b := Bot{
 			api: moderationAPI(t, false, &methods, &report), redis: rdb, logger: slog.New(slog.NewJSONHandler(&logs, nil)),
-			spamProcessor:   primaryResult{structs.SpamCheckResult{SpamScore: 0.45, Reasoning: "primary reason"}},
+			spamProcessor:   primaryResult{structs.SpamCheckResult{SpamScore: 0.45, ValueScore: new(0.01), Reasoning: "primary reason"}},
 			config:          &Config{Threshold: 0.59, LogChannels: map[int64]int64{-10: -20}},
 			profileReviewer: reviewer, reviewSlots: make(chan struct{}, 1),
 		}
@@ -246,6 +246,7 @@ func TestProfileDecisionLog(t *testing.T) {
 		event := profileLogEvent(t, logs.String())
 		for key, want := range map[string]any{
 			"level": "INFO", "channelID": -10.0, "messageID": 5.0, "userID": 42.0, "primarySpamScore": 0.45,
+			"valueScore": 0.01, "valueThreshold": 0.50,
 			"meaningScore": 0.05, "meaningThreshold": 0.10, "profileFields": "bio,channel_title,latest_channel_post",
 		} {
 			if event[key] != want {
